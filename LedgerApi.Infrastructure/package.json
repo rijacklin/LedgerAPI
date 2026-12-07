@@ -1,0 +1,11 @@
+{
+  "name": "ledger-api-infrastructure",
+  "private": true,
+  "description": "Pins the AWS CDK CLI used to synthesize, deploy, and destroy the LedgerAPI stacks.",
+  "devDependencies": {
+    "aws-cdk": "2.1149.0"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

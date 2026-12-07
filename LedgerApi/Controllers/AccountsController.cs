@@ -14,6 +14,8 @@ namespace LedgerApi.Controllers
     [ApiController]
     public class AccountsController(AccountService accounts, LedgerService ledger) : ControllerBase
     {
+        public const int MaxIdempotencyKeyLength = 255;
+
         /// <summary>
         /// Lists accounts ordered by name, one page at a time. Pass the previous page's
         /// <c>nextCursor</c> as <paramref name="cursor"/> to continue.
@@ -85,6 +87,15 @@ namespace LedgerApi.Controllers
             if (string.IsNullOrWhiteSpace(idempotencyKey))
             {
                 return Problem("Idempotency-Key header is required.", statusCode: 400);
+            }
+            // Same limit as Stripe. Longer keys would bloat the unique index, and past ~2.7 KB
+            // PostgreSQL can't index them at all.
+            if (idempotencyKey.Length > MaxIdempotencyKeyLength)
+            {
+                return Problem(
+                    $"Idempotency-Key must be at most {MaxIdempotencyKeyLength} characters.",
+                    statusCode: 400
+                );
             }
 
             PostResult result = await ledger.PostAsync(id, idempotencyKey, req, ct);

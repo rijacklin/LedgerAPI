@@ -1,0 +1,3 @@
+{
+  "app": "dotnet publish ../LedgerApi/LedgerApi.csproj -c Release -r linux-arm64 --self-contained false -o ../artifacts/lambda/api --nologo -v q && dotnet publish ../LedgerApi.Migrator/LedgerApi.Migrator.csproj -c Release -r linux-arm64 --self-contained false -o ../artifacts/lambda/migrator --nologo -v q && dotnet run --project LedgerApi.Infrastructure.csproj"
+}

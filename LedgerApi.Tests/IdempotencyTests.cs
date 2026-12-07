@@ -145,6 +145,25 @@ namespace LedgerApi.Tests
         }
 
         /// <summary>
+        /// Keys longer than 255 characters are rejected with 400 before anything is stored; at
+        /// the limit, the post goes through.
+        /// </summary>
+        [Fact]
+        public async Task Idempotency_Key_Longer_Than_255_Characters_Returns_400()
+        {
+            var accountId = await CreateAccountAsync(
+                new CreateAccountRequest("TestAccount", "CAD")
+            );
+            PostTransactionRequest charge = new(TransactionType.Charge, 10_000, "CAD", null);
+
+            var tooLong = await PostTransactionAsync(accountId, charge, new string('k', 256));
+            Assert.Equal(HttpStatusCode.BadRequest, tooLong.StatusCode);
+
+            var atLimit = await PostTransactionAsync(accountId, charge, new string('k', 255));
+            Assert.Equal(HttpStatusCode.Created, atLimit.StatusCode);
+        }
+
+        /// <summary>
         /// Reusing a key with a different payload is rejected with 422 and a machine-readable code,
         /// and does not create a second transaction.
         /// </summary>

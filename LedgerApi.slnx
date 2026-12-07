@@ -1,4 +1,7 @@
 <Solution>
+  <Project Path="LedgerApi.Infrastructure.Tests/LedgerApi.Infrastructure.Tests.csproj" />
+  <Project Path="LedgerApi.Infrastructure/LedgerApi.Infrastructure.csproj" />
+  <Project Path="LedgerApi.Migrator/LedgerApi.Migrator.csproj" />
   <Project Path="LedgerApi.Tests/LedgerApi.Tests.csproj" />
   <Project Path="LedgerApi/LedgerApi.csproj" />
 </Solution>

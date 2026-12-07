@@ -1,0 +1,56 @@
+name: AWS deploy check
+
+# Deploys LedgerStack to AWS, tests it, then destroys it, so nothing is left running.
+# Started by hand, and the production environment requires approval before it runs.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aws-deploy-check
+  cancel-in-progress: false
+
+jobs:
+  deploy-test-destroy:
+    name: Deploy, test, and destroy
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: production
+    permissions:
+      contents: read
+      id-token: write # exchanges GitHub's OIDC token for short-lived AWS credentials
+    defaults:
+      run:
+        working-directory: LedgerApi.Infrastructure
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+      - run: npm ci
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          mask-aws-account-id: true
+          role-duration-seconds: 3600
+      # Publishes both Lambda packages, synthesizes (with cdk-nag), runs migrations, then
+      # updates the API. The deploy role is allowed to call the API so it can be tested.
+      - name: Deploy
+        run: >-
+          npx cdk deploy LedgerStack --require-approval never
+          --context invokerRoleName=ledger-github-deploy
+          --outputs-file "$RUNNER_TEMP/cdk-outputs.json"
+      - name: Test the deployed API
+        run: bash verify-deployment.sh "$(jq -r '.LedgerStack.ApiUrl' "$RUNNER_TEMP/cdk-outputs.json")"
+      # Runs even if an earlier step failed or the run was cancelled.
+      - name: Destroy
+        if: always()
+        run: npx cdk destroy LedgerStack --force
