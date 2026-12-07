@@ -1,10 +1,11 @@
+using System.Data;
 using System.Security.Cryptography;
 using System.Text;
 using LedgerApi.Contracts.Requests;
 using LedgerApi.Data;
 using LedgerApi.Domain;
-using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Npgsql;
 
 namespace LedgerApi.Services
 {
@@ -60,10 +61,46 @@ namespace LedgerApi.Services
                 return new PostResult.Rejected(amountViolation);
             }
 
-            Account? account = await context.Accounts.FirstOrDefaultAsync(
-                x => x.Id == accountId,
-                ct
-            );
+            for (int attempt = 1; ; attempt++)
+            {
+                try
+                {
+                    return await PostAttemptAsync(accountId, idempotencyKey, req, type, requestedAmount, requestHash, ct);
+                }
+                // Npgsql may wrap the PostgreSQL error as a transient EF Core failure.
+                catch (Exception ex)
+                    when (ex.GetBaseException() is PostgresException
+                    {
+                        SqlState: PostgresErrorCodes.LockNotAvailable,
+                    })
+                {
+                    if (attempt == Backoff.MaxAttempts)
+                    {
+                        return new PostResult.Busy();
+                    }
+                    await Task.Delay(Backoff.Delay(attempt, Random.Shared), ct);
+                }
+            }
+        }
+
+        private async Task<PostResult> PostAttemptAsync(
+            Guid accountId,
+            string idempotencyKey,
+            PostTransactionRequest req,
+            TransactionType type,
+            Money requestedAmount,
+            string requestHash,
+            CancellationToken ct
+        )
+        {
+            await using var write = await context.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
+
+            // Serialize writes to this account so rule checks see the latest committed transactions.
+            var lockedAccounts = await context.Accounts
+                .FromSql($"""SELECT * FROM "Accounts" WHERE "Id" = {accountId} FOR UPDATE NOWAIT""")
+                .AsNoTracking()
+                .ToListAsync(ct);
+            Account? account = lockedAccounts.SingleOrDefault();
             if (account is null)
             {
                 return new PostResult.AccountNotFound();
@@ -108,7 +145,10 @@ namespace LedgerApi.Services
                 RequestHash = requestHash,
                 CreatedAt = DateTimeOffset.UtcNow,
             };
-            return await PersistAsync(transaction, ct);
+            context.Transactions.Add(transaction);
+            await context.SaveChangesAsync(ct);
+            await write.CommitAsync(ct);
+            return new PostResult.Created(transaction);
         }
 
         /// <summary>
@@ -239,58 +279,6 @@ namespace LedgerApi.Services
             return existing.RequestHash == requestHash
                 ? new PostResult.Replayed(existing)
                 : new PostResult.KeyReuseMismatch();
-        }
-
-        /// <summary>
-        /// Inserts the transaction. If the database is busy, retries with exponential backoff and
-        /// returns <see cref="PostResult.Busy"/> once <see cref="Backoff.MaxAttempts"/> is reached.
-        /// If a concurrent request with the same idempotency key wins the race, resolves against the
-        /// winner's row as a replay or mismatch instead of failing.
-        /// </summary>
-        private async Task<PostResult> PersistAsync(
-            LedgerTransaction transaction,
-            CancellationToken ct
-        )
-        {
-            context.Transactions.Add(transaction);
-
-            for (int attempt = 1; ; attempt++)
-            {
-                try
-                {
-                    await context.SaveChangesAsync(ct);
-                    return new PostResult.Created(transaction);
-                }
-                // collision has occurred; applies exponential backoff to resolve (wait a random time, then retry)
-                catch (DbUpdateException ex)
-                    when (ex.InnerException is SqliteException { SqliteErrorCode: 5 or 6 })
-                {
-                    if (attempt == Backoff.MaxAttempts)
-                    {
-                        return new PostResult.Busy();
-                    }
-                    await Task.Delay(Backoff.Delay(attempt, Random.Shared), ct);
-                }
-                // a transaction with this idempotency-key was already committed; return it (or KeyReuseMismatch if the payload differs)
-                catch (DbUpdateException ex)
-                    when (ex.InnerException is SqliteException { SqliteErrorCode: 19 })
-                {
-                    context.Entry(transaction).State = EntityState.Detached;
-                    if (
-                        await FindExistingTransactionAsync(
-                            transaction.AccountId,
-                            transaction.IdempotencyKey,
-                            transaction.RequestHash,
-                            ct
-                        ) is
-                        { } concurrentResult
-                    )
-                    {
-                        return concurrentResult;
-                    }
-                    throw;
-                }
-            }
         }
 
         /// <summary>

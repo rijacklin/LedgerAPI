@@ -11,8 +11,9 @@ builder.Services.AddControllers();
 builder.Services.AddOpenApi();
 
 // Retrieve connection string and register Db context.
-var connectionString = builder.Configuration.GetConnectionString("Ledger");
-builder.Services.AddDbContext<LedgerDbContext>(ctx => ctx.UseSqlite(connectionString));
+var connectionString = builder.Configuration.GetConnectionString("Ledger")
+    ?? throw new InvalidOperationException("Configure ConnectionStrings:Ledger for PostgreSQL.");
+builder.Services.AddDbContext<LedgerDbContext>(ctx => ctx.UseNpgsql(connectionString));
 
 builder.Services.AddScoped<LedgerService>();
 

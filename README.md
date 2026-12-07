@@ -6,7 +6,7 @@
 | ----------- | -----------                                                     |
 | Build       | [![CI](https://github.com/rijacklin/LedgerAPI/actions/workflows/ci.yml/badge.svg)](https://github.com/rijacklin/LedgerAPI/actions/workflows/ci.yml) |
 | Source      | https://github.com/rijacklin/LedgerAPI                          |
-| Stack       | C#, ASP.NET Core, Entity Framework Core, SQLite, xUnit          |
+| Stack       | C#, ASP.NET Core, Entity Framework Core, PostgreSQL, xUnit      |
 | Keywords    | ledger, payments, idempotency, REST, API, accounting            |
 
 [dotnet-requirement]: https://img.shields.io/badge/.NET-10.0-512BD4
@@ -24,7 +24,7 @@ ___________
 - **Money handling:** Models the concept of 'Money' using a [value object](https://martinfowler.com/eaaCatalog/money.html). See [`Money`](LedgerApi/Domain/Money.cs).
 - **Derived balances:** Rather than store account balances on the model they are calculated at request time (at the significant cost of an at-least `O(n)` operation).
 - **Rules as data:** When business rules are violated, the API returns descriptive errors instead of throwing exceptions. See [`LedgerRules`](LedgerApi/Domain/LedgerRules.cs).
-- **Testing:** Unit tests cover the money and ledger rules and the backoff delays. Integration tests run the real HTTP pipeline against a temporary SQLite database, including a test that holds the database's write lock to force a collision. See [`IdempotencyTests`](LedgerApi.Tests/IdempotencyTests.cs) and [`TransactionRetryTests`](LedgerApi.Tests/TransactionRetryTests.cs).
+- **Testing** Covers money, ledger rules, and backoff delays in unit tests. Integration tests run the real HTTP pipeline against temporary PostgreSQL databases and hold a row lock to verify retries. See [`IdempotencyTests`](LedgerApi.Tests/IdempotencyTests.cs) and [`TransactionRetryTests`](LedgerApi.Tests/TransactionRetryTests.cs).
 - **CI:** Every push to `main` and every pull request runs a Release build and the full test suite. See [`ci.yml`](.github/workflows/ci.yml).
 
 ## Idempotency
@@ -63,15 +63,15 @@ It is critical that a replay is checked before applying the business rules. For 
 
 ### Resolving collisions using exponential backoff
 
-- **Problem:** When multiple idempotent requests are being posted to the API, collisions can occur. SQLite allows one writer at a time, so concurrent writes can collide on the database's write lock. How should repeated, concurrent requests be handled so that they stop colliding and can each reach the API?
-- **Decision:** Following what I learned in University from the book "Computer Networking: A Top-Down Approach", I implemented a simple exponential-backoff algorithm that retries a write that hits the database's write lock, waiting a random multiple of 50 ms (between 0 and 2^n − 1 units after the nth failure) before each retry. The randomness stops colliding requests from retrying in lockstep. After 5 attempts the API gives up and returns `503`, and the client should retry with the same idempotency key.
-- **Tradeoff:** Retries add bounded latency: at most about 1.3 seconds of waiting across all attempts, then a `503`. SQLite's single-writer lock is what makes collisions likely, so a different database would call for a different strategy. For a real-world payments API, a more complex and robust approach to the concept of exponential-backoff would need to be implemented to not cause unnecessary delays.
+- **Problem** Concurrent requests on the same account could both pass a refund or payout check before either records its transaction.
+- **Decision** Each post acquires a PostgreSQL row lock on the account and holds it through the idempotency check, business rules, and transaction insert. On collision, the API retries the whole operation with a randomized exponential backoff, inspired by the book *Computer Networking: A Top-Down Approach*.
+- **Tradeoff** Writes to different accounts can proceed concurrently. Writes to a busy account can spend up to 1.3 seconds in backoff. After five failed attempts the API returns `503`, and the client can retry with the same idempotency key.
 
 ### Testing
 
 - **Problem:** A ledger has to behave the same way on every retry and under contention, which is hard to confirm by hand.
-- **Decision:** I decided to implement both unit tests for transaction rule violations and the backoff delays, and integration tests for endpoint behaviour. The integration tests host the API in-process with `WebApplicationFactory` and give each run its own temporary SQLite file.
-- **Tradeoff:** Using a real database file instead of mocks means the migrations, the unique index and the write-lock behaviour are all exercised, at the cost of slower tests. I did not write a test that sends two requests with the same key at the same instant; the collision that is tested is a held write lock.
+- **Decision** The integration tests host the API in-process with `WebApplicationFactory` and create a temporary PostgreSQL database for each fixture.
+- **Tradeoff** Running against a real server exercises migrations, the unique index, and row-lock retries. Integration tests require PostgreSQL to be running.
 
 ## Known limitations
 
@@ -82,16 +82,22 @@ It is critical that a replay is checked before applying the business rules. For 
 
 ## Run it
 
+Install the .NET 10 SDK and start Docker. Run these commands from the repository root.
+
 ```bash
+docker compose up -d --wait
 dotnet run --project LedgerApi
 ```
 
-By default, the API listens on localhost port 5052.
+Open the dashboard at [http://localhost:5052](http://localhost:5052). EF Core applies the PostgreSQL migration at startup. The Compose database listens on port 5432 on the local machine and persists in a named Docker volume.
+
+The Development connection string matches the local Compose credentials. Set `ConnectionStrings__Ledger` to use a different server or to run outside the Development environment. The switch starts with a fresh PostgreSQL database.
 
 ## Run the tests
 
 ```bash
+docker compose up -d --wait
 dotnet test
 ```
 
-API testing covers both unit tests (Money operations, transaction rules, backoff delays) and integration tests (API endpoints, idempotency, and retry after a write collision).
+The integration tests use the Compose server by default. To use another server, set `LEDGER_TEST_POSTGRES` to a maintenance connection string for a role that can create and drop the temporary test databases.

@@ -1,28 +1,29 @@
+using System.Data.Common;
 using System.Net;
 using System.Net.Http.Json;
 using LedgerApi.Contracts.Requests;
 using LedgerApi.Contracts.Responses;
+using LedgerApi.Data;
 using LedgerApi.Domain;
-using Microsoft.Data.Sqlite;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.Extensions.DependencyInjection;
+using Npgsql;
 
 namespace LedgerApi.Tests;
 
-/// <summary>
-/// Integration test for retrying a collided write: another connection holds the database's write lock,
-/// then lets go, and the post succeeds on a retry without creating a duplicate.
-/// </summary>
 public class TransactionRetryTests(LedgerApiFactory factory) : IClassFixture<LedgerApiFactory>
 {
-    private readonly HttpClient _client = factory.CreateClient();
-
-    /// <summary>
-    /// A post that collides with a held write lock is retried and still creates exactly one transaction.
-    /// </summary>
     [Fact]
-    public async Task Post_retries_after_collision_and_creates_one_transaction()
+    public async Task Post_retries_after_account_lock_collision_and_creates_one_transaction()
     {
-        // create an account
-        var created = await _client.PostAsJsonAsync(
+        var collision = new ReleaseLockOnCollision();
+        using var host = factory.WithWebHostBuilder(builder => builder.ConfigureServices(services =>
+            services.AddDbContext<LedgerDbContext>(options => options.AddInterceptors(collision))
+        ));
+        using var client = host.CreateClient();
+        using var created = await client.PostAsJsonAsync(
             "/accounts/",
             new CreateAccountRequest("TestAccount", "CAD")
         );
@@ -30,41 +31,53 @@ public class TransactionRetryTests(LedgerApiFactory factory) : IClassFixture<Led
         var account = await created.Content.ReadFromJsonAsync<AccountResponse>();
         Assert.NotNull(account);
 
-        // another connection takes the database's write lock
-        using var blocker = new SqliteConnection(factory.ConnectionString);
-        blocker.Open();
-        using (var begin = blocker.CreateCommand())
-        {
-            begin.CommandText = "BEGIN IMMEDIATE";
-            begin.ExecuteNonQuery();
-        }
+        await using var blocker = new NpgsqlConnection(factory.ConnectionString);
+        await blocker.OpenAsync();
+        await using var write = await blocker.BeginTransactionAsync();
+        await using var command = new NpgsqlCommand(
+            """SELECT "Id" FROM "Accounts" WHERE "Id" = $1 FOR UPDATE""",
+            blocker,
+            write
+        );
+        command.Parameters.Add(new NpgsqlParameter { Value = account.Id });
+        Assert.Equal(account.Id, await command.ExecuteScalarAsync());
+        collision.Release = ct => write.RollbackAsync(ct);
 
-        // post a charge: the first attempt waits out the 1s timeout and collides
-        var req = new HttpRequestMessage(HttpMethod.Post, $"/accounts/{account.Id}/transactions")
+        using var req = new HttpRequestMessage(HttpMethod.Post, $"/accounts/{account.Id}/transactions")
         {
             Content = JsonContent.Create(
                 new PostTransactionRequest(TransactionType.Charge, 10_000, "CAD", null)
             ),
         };
         req.Headers.Add("Idempotency-Key", "retry-1");
-        Task<HttpResponseMessage> posting = _client.SendAsync(req);
 
-        // release the lock while the request is still retrying
-        await Task.Delay(1_500);
-        using (var rollback = blocker.CreateCommand())
-        {
-            rollback.CommandText = "ROLLBACK";
-            rollback.ExecuteNonQuery();
-        }
-
-        var res = await posting;
+        using var res = await client.SendAsync(req);
         Assert.Equal(HttpStatusCode.Created, res.StatusCode);
+        Assert.Equal(1, collision.Count);
 
-        // exactly one transaction was recorded
-        var list = await _client.GetAsync($"/accounts/{account.Id}/transactions");
+        using var list = await client.GetAsync($"/accounts/{account.Id}/transactions");
         list.EnsureSuccessStatusCode();
         var transactions = await list.Content.ReadFromJsonAsync<List<TransactionResponse>>();
         Assert.NotNull(transactions);
         Assert.Single(transactions);
+    }
+
+    private sealed class ReleaseLockOnCollision : DbCommandInterceptor
+    {
+        public Func<CancellationToken, Task> Release { get; set; } = _ => Task.CompletedTask;
+        public int Count { get; private set; }
+
+        public override async Task CommandFailedAsync(
+            DbCommand command,
+            CommandErrorEventData eventData,
+            CancellationToken cancellationToken = default
+        )
+        {
+            if (eventData.Exception is PostgresException { SqlState: PostgresErrorCodes.LockNotAvailable })
+            {
+                Count++;
+                await Release(cancellationToken);
+            }
+        }
     }
 }

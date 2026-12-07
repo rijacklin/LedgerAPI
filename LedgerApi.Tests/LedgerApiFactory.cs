@@ -1,55 +1,63 @@
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Npgsql;
 
 namespace LedgerApi.Tests
 {
     /// <summary>
-    /// Hosts the API in-process for integration tests, backed by its own temporary SQLite file.
-    /// The file is created by migrations at startup and deleted when the factory is disposed.
+    /// Hosts the API in-process with a dedicated PostgreSQL database per test fixture.
     /// </summary>
     public class LedgerApiFactory : WebApplicationFactory<Program>
     {
-        // create temporary test sqlite db file
-        private readonly string _dbPath = Path.Combine(
-            Path.GetTempPath(),
-            $"ledger-test-{Guid.NewGuid():N}.db"
-        );
+        private const string ComposeConnection =
+            "Host=127.0.0.1;Port=5432;Database=postgres;Username=ledger;Password=ledger";
+        private readonly string _databaseName = $"ledger_test_{Guid.NewGuid():N}";
+        private readonly string _adminConnection =
+            Environment.GetEnvironmentVariable("LEDGER_TEST_POSTGRES") ?? ComposeConnection;
+        private bool _hostConfigured;
 
         /// <summary>
-        /// Connection string for the temporary database, so tests can open their own connection to it.
-        /// The 1-second timeout makes a locked database fail fast, which lets the retry path be exercised.
+        /// Connection string for the fixture database. Tests can open independent connections to it.
         /// </summary>
-        public string ConnectionString => $"Data Source={_dbPath};Pooling=False;Default Timeout=1";
+        public string ConnectionString =>
+            new NpgsqlConnectionStringBuilder(_adminConnection)
+            {
+                Database = _databaseName,
+                Pooling = false,
+            }.ConnectionString;
 
         /// <summary>
-        /// Points the API at the temporary database. Pooling is disabled so SQLite releases the file
-        /// when connections close, allowing it to be deleted on dispose.
+        /// Points the API at a fresh database that EF creates and migrates at startup.
         /// </summary>
-        protected override void ConfigureWebHost(IWebHostBuilder builder) =>
+        protected override void ConfigureWebHost(IWebHostBuilder builder)
+        {
+            _hostConfigured = true;
             builder.UseSetting("ConnectionStrings:Ledger", ConnectionString);
+        }
 
         /// <summary>
-        /// Deletes the temporary database file.
+        /// Drops the generated fixture database after closing the test host.
         /// </summary>
         protected override void Dispose(bool disposing)
         {
             base.Dispose(disposing);
 
-            if (!disposing)
+            if (!disposing || !_hostConfigured)
             {
                 return;
             }
 
             try
             {
-                File.Delete(_dbPath);
+                using var connection = new NpgsqlConnection(_adminConnection);
+                connection.Open();
+                using var command = connection.CreateCommand();
+                command.CommandText = $"DROP DATABASE IF EXISTS \"{_databaseName}\"";
+                command.ExecuteNonQuery();
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            catch (NpgsqlException ex)
             {
-                // best effort clean-up
-                Console.Error.WriteLine(
-                    $"Could not delete test database '{_dbPath}': {ex.Message}"
-                );
+                Console.Error.WriteLine($"Could not drop test database '{_databaseName}': {ex.Message}");
             }
         }
     }
