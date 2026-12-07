@@ -16,6 +16,23 @@ namespace LedgerApi.Controllers
     public class AccountsController(LedgerDbContext context, LedgerService service) : ControllerBase
     {
         /// <summary>
+        /// Lists the accounts available for viewing or posting transactions.
+        /// </summary>
+        [HttpGet]
+        public async Task<ActionResult<List<AccountResponse>>> GetAccounts(CancellationToken ct) =>
+            await context.Accounts
+                .AsNoTracking()
+                .OrderBy(account => account.Name)
+                .ThenBy(account => account.Id)
+                .Select(account => new AccountResponse(
+                    account.Id,
+                    account.Name,
+                    account.Currency,
+                    account.CreatedAt
+                ))
+                .ToListAsync(ct);
+
+        /// <summary>
         /// Creates a new account in the given currency.
         /// </summary>
         [HttpPost]

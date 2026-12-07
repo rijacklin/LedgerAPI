@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Transactions | Ledger</title>
+    <link rel="stylesheet" href="./dashboard.css">
+    <script type="module" src="./dashboard.js"></script>
+</head>
+<body>
+    <header class="site-header">
+        <div class="shell brand">
+            <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+            Ledger
+        </div>
+    </header>
+
+    <main id="dashboard" class="shell">
+        <noscript><p>Enable JavaScript to use the transaction dashboard.</p></noscript>
+        <div v-cloak>
+            <div class="page-heading">
+                <h1>Transactions</h1>
+                <p>Review account activity and record new transactions.</p>
+            </div>
+
+            <p v-if="loadingAccounts" class="panel notice" role="status">Loading accounts…</p>
+            <div v-else-if="accountsError" class="panel notice">
+                <p role="alert">{{ accountsError }}</p>
+                <button class="button secondary" type="button" @click="loadAccounts">Retry</button>
+            </div>
+            <template v-else>
+                <section class="panel account-panel" aria-label="Account">
+                    <div v-if="accounts.length" class="account-picker">
+                        <label for="active-account">Account</label>
+                        <select id="active-account" v-model="accountId" :disabled="savingTransaction || savingAccount">
+                            <option v-for="account in accounts" :key="account.id" :value="account.id">
+                                {{ account.name }} · {{ account.currency }}
+                            </option>
+                        </select>
+                    </div>
+                    <details :open="!accounts.length" class="account-setup">
+                        <summary>Create an account</summary>
+                        <form class="account-form" @submit.prevent="createAccount">
+                            <p v-if="!accounts.length" class="muted">Create an account to start recording transactions.</p>
+                            <fieldset :disabled="savingAccount || savingTransaction">
+                                <label for="account-name">Account name</label>
+                                <input id="account-name" v-model.trim="accountName" maxlength="200" required>
+                                <label for="account-currency">Currency code</label>
+                                <input id="account-currency" v-model.trim="accountCurrency" maxlength="3"
+                                    pattern="[A-Za-z]{3}" placeholder="CAD" required>
+                                <button class="button secondary" type="submit">
+                                    {{ savingAccount ? 'Creating…' : 'Create account' }}
+                                </button>
+                            </fieldset>
+                            <p v-if="accountError" class="feedback error" role="alert">{{ accountError }}</p>
+                        </form>
+                    </details>
+                </section>
+
+                <div v-if="activeAccount" class="dashboard-grid">
+                    <section class="panel activity" aria-labelledby="history-heading">
+                        <div class="panel-heading">
+                            <div>
+                                <h2 id="history-heading">Transaction history</h2>
+                                <p v-if="!loadingHistory && !historyError" class="muted">
+                                    {{ transactions.length }} {{ transactions.length === 1 ? 'transaction' : 'transactions' }}
+                                </p>
+                            </div>
+                            <button class="button secondary" type="button" @click="loadHistory"
+                                :disabled="loadingHistory || savingTransaction">Refresh</button>
+                        </div>
+
+                        <p v-if="loadingHistory" class="empty-state" role="status">Loading transactions…</p>
+                        <p v-else-if="historyError" class="empty-state error" role="alert">{{ historyError }}</p>
+                        <div v-else-if="!transactions.length" class="empty-state">
+                            <strong>No transactions yet</strong>
+                            <p>Record a charge to add the first entry.</p>
+                        </div>
+                        <div v-else class="table-scroll" role="region" aria-label="Transaction history table" tabindex="0">
+                            <table>
+                                <thead>
+                                    <tr>
+                                        <th scope="col">Transaction</th>
+                                        <th scope="col">Date</th>
+                                        <th scope="col" class="amount">Amount</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    <tr v-for="transaction in transactions" :key="transaction.id">
+                                        <td>
+                                            <span class="type"><span class="type-dot" :class="transaction.type" aria-hidden="true"></span>{{ transaction.type }}</span>
+                                            <small class="transaction-id" :title="transaction.id">{{ transaction.id }}</small>
+                                        </td>
+                                        <td><time :datetime="transaction.createdAt">{{ formatDate(transaction.createdAt) }}</time></td>
+                                        <td class="amount" :class="{ positive: transaction.type === 'Charge' }">
+                                            {{ formatAmount(transaction.type === 'Charge' ? transaction.amount : -transaction.amount, transaction.currency) }}
+                                        </td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <section class="panel entry" aria-labelledby="entry-heading">
+                        <h2 id="entry-heading">New transaction</h2>
+                        <form @submit.prevent="createTransaction">
+                            <fieldset :disabled="savingTransaction || loadingHistory || Boolean(historyError)">
+                                <label for="transaction-type">Type</label>
+                                <select id="transaction-type" v-model="type">
+                                    <option>Charge</option>
+                                    <option>Refund</option>
+                                    <option>Payout</option>
+                                </select>
+
+                                <label for="transaction-amount">Amount</label>
+                                <div class="amount-field">
+                                    <input id="transaction-amount" v-model.trim="amount" inputmode="decimal"
+                                        :placeholder="amountPlaceholder" aria-describedby="amount-hint" required>
+                                    <span aria-hidden="true">{{ activeAccount.currency }}</span>
+                                </div>
+                                <p id="amount-hint" class="field-hint">Enter a positive amount in {{ activeAccount.currency }}.</p>
+
+                                <template v-if="type === 'Refund'">
+                                    <label for="original-charge">Original charge</label>
+                                    <select id="original-charge" v-model="originalTransactionId" required>
+                                        <option value="" disabled>{{ charges.length ? 'Select a charge' : 'No charges available' }}</option>
+                                        <option v-for="charge in charges" :key="charge.id" :value="charge.id">
+                                            {{ formatAmount(charge.amount, charge.currency) }} · {{ formatDate(charge.createdAt) }} · {{ charge.id.slice(0, 8) }}
+                                        </option>
+                                    </select>
+                                </template>
+
+                                <button class="button primary" type="submit">
+                                    {{ savingTransaction ? 'Recording…' : 'Record transaction' }}
+                                </button>
+                            </fieldset>
+                            <p v-if="transactionError" class="feedback error" role="alert">{{ transactionError }}</p>
+                            <p v-if="transactionStatus" class="feedback positive" role="status">{{ transactionStatus }}</p>
+                        </form>
+                    </section>
+                </div>
+            </template>
+        </div>
+    </main>
+</body>
+</html>
