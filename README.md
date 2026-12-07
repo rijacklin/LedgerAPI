@@ -12,73 +12,93 @@
 [dotnet-requirement]: https://img.shields.io/badge/.NET-10.0-512BD4
 [aspnet-core]: https://img.shields.io/badge/ASP.NET%20Core-10.0-512BD4
 
-LedgerAPI is an ASP.NET Core REST API that represents a simple implementation of a transaction-processing system. This API was developed to solidify my understanding of systems design concepts and is not intended to be used in production. Idempotency is the most significant concept expressed by this API and its design was inspired by [Stripe](https://stripe.com/blog/idempotency).
+LedgerAPI is a reference implementation of an append-only, transaction-processing ledger, built with ASP.NET Core and PostgreSQL. Accounts receive charges, refunds, and payouts through an idempotent `POST` endpoint modelled on [Stripe's idempotency keys](https://stripe.com/blog/idempotency): a client can retry any post safely, and concurrent posts to the same account are serialized so that business rules are always checked against committed state. A small web dashboard is served from the same app.
 
 <br/>
 
 ___________
 
-## Key Concepts of the LedgerAPI
+## Highlights
 
-- **Idempotent posting:** `POST` transactions are idempotent to ensure the API adheres to the concept of ["effectively-once" semantics](https://www.confluent.io/blog/exactly-once-semantics-are-possible-heres-how-apache-kafka-does-it/). See [`LedgerService.PostAsync`](LedgerApi/Services/LedgerService.cs) and [`IdempotencyTests`](LedgerApi.Tests/IdempotencyTests.cs).
-- **Money handling:** Models the concept of 'Money' using a [value object](https://martinfowler.com/eaaCatalog/money.html). See [`Money`](LedgerApi/Domain/Money.cs).
-- **Derived balances:** Rather than store account balances on the model they are calculated at request time (at the significant cost of an at-least `O(n)` operation).
-- **Rules as data:** When business rules are violated, the API returns descriptive errors instead of throwing exceptions. See [`LedgerRules`](LedgerApi/Domain/LedgerRules.cs).
-- **Testing** Covers money, ledger rules, and backoff delays in unit tests. Integration tests run the real HTTP pipeline against temporary PostgreSQL databases and hold a row lock to verify retries. See [`IdempotencyTests`](LedgerApi.Tests/IdempotencyTests.cs) and [`TransactionRetryTests`](LedgerApi.Tests/TransactionRetryTests.cs).
+- **Idempotent posting:** Every `POST` to an account's transactions takes an `Idempotency-Key`, giving ["effectively-once" semantics](https://www.confluent.io/blog/exactly-once-semantics-are-possible-heres-how-apache-kafka-does-it/). See [`LedgerService.PostAsync`](LedgerApi/Services/LedgerService.cs) and [`IdempotencyTests`](LedgerApi.Tests/IdempotencyTests.cs).
+- **Per-account serialization:** Posts lock the account row in PostgreSQL, so concurrent refunds and payouts can't both pass a check that only one of them should.
+- **Money as a value object:** Amounts are integer minor units in a [`Money`](LedgerApi/Domain/Money.cs) [value object](https://martinfowler.com/eaaCatalog/money.html) that don't mix currencies and don't wrap integer overflow.
+- **Rules as data:** Business rule violations are handled by returning fixed error codes (`422` problem details). See [`LedgerRules`](LedgerApi/Domain/LedgerRules.cs).
+- **Full PostgreSQL integration testing:** Tests run through the entire app in a [Testcontainers](https://dotnet.testcontainers.org/) container against throwaway PostgreSQL databases, including lock contention, lock timeouts, and concurrent posts with the same key. See [`TransactionRetryTests`](LedgerApi.Tests/TransactionRetryTests.cs).
 - **CI:** Every push to `main` and every pull request runs a Release build and the full test suite. See [`ci.yml`](.github/workflows/ci.yml).
+
+## API
+
+All amounts are integers in the minor units of the account's currency (e.g., cents for CAD).
+
+| Method | Route | Description |
+| ------ | ----- | ----------- |
+| `GET`  | `/accounts?limit=&cursor=` | Lists accounts by name, one page at a time. Returns `{ items, nextCursor }`; pass `nextCursor` back as `cursor` for the next page. `limit` is 1–200 (default 50). |
+| `POST` | `/accounts` | Creates an account in a given currency. |
+| `GET`  | `/accounts/{id}/balance` | Returns the account's current balance. |
+| `POST` | `/accounts/{id}/transactions` | Posts a charge, refund, or payout. Requires an `Idempotency-Key` header. |
+| `GET`  | `/accounts/{id}/transactions` | Lists the account's transactions, oldest first. |
+
+[`LedgerApi.http`](LedgerApi/LedgerApi.http) walks through each endpoint, including the replay and rule-violation cases.
 
 ## Idempotency
 
-The most important concept explored in the LedgerAPI is idempotency. Similar to how the [Stripe API](https://docs.stripe.com/api/idempotent_requests) is designed, the LedgerAPI uses an idempotency-key field in the header to ensure the API adheres to "effectively once" semantics for transactions. This is crucial because in a real-world payment-processing API, violating "effectively once" semantics on posted transactions would, for example, lead to customers being charged more than once for a given transaction.
+LedgerAPI follows the [Stripe model](https://docs.stripe.com/api/idempotent_requests) for idempotent requests: the client generates a key for each logical operation and sends it in the `Idempotency-Key` header, and every retry of that operation reuses the key.
 
-As `GET` routes are inherently idempotent (i.e., repeating a request does not change server state; see the [`HttpGet`](LedgerApi/Controllers/AccountsController.cs) routes), only `POST` routes need to be considered for idempotent behaviour in the LedgerAPI. The following routes were designed to adhere to the semantics of idempotency:
+`GET` routes don't change server state, so only `POST /accounts/{id}/transactions` needs idempotency handling:
 
 | Request | Result |
 | ------- | ------ |
 | `POST` charge, key `k1` | `201 Created` |
-| same request, key `k1` | `200 OK`, original transaction is returned; duplicate transaction is not appended to ledger. |
-| different amount, key `k1` | `422`, `idempotency_key_reuse` returned. |
+| same request, key `k1` | `200 OK` with the original transaction; no duplicate is appended to the ledger. |
+| different amount, key `k1` | `422`, `idempotency_key_reuse` |
 | no `Idempotency-Key` header | `400 Bad Request` |
-| write keeps colliding with other requests; retries exhausted | `503 Service Unavailable`; the client should retry with the same key. |
+| account stays locked by other posts past the lock timeout | `503 Service Unavailable`; the client should retry with the same key. |
 
-Importantly, the concept of replaying transactions allows a client to safely retry a request for which it has not received a response (e.g., the network dropped the `201 Created` after the charge transaction was already persisted to the ledger).
+Replays make it safe to retry a request whose response was lost (e.g., when the network drops the `201 Created` after the charge was already recorded).
 
-A unique index on the account and idempotency key guarantees at most one ledger row per key, and each row also stores a fingerprint (i.e., a hash) of the request it was posted with. When a request arrives with an idempotency key that has already been posted to the account ledger, the API compares the stored fingerprint with the fingerprint of the new request. If the fingerprints match, the original transaction is returned with `200 OK` (instead of appending a duplicate transaction); if the fingerprints differ, the request is rejected and the API returns status code `422`, `idempotency_key_reuse`.
+A unique index on account and idempotency key guarantees at most one ledger row per key. Each row also stores a SHA-256 fingerprint of the request it was posted with. When a key has already been used on the account, the API compares fingerprints: a match returns the original transaction with `200 OK`, and a mismatch is rejected with `422`, `idempotency_key_reuse`.
 
-It is critical that a replay is checked before applying the business rules. For example, if a client retries a refund of 60 against a charge of 100 whose first refund of 60 was already persisted, `CheckRefund` would count the earlier refund against the retry, find only 40 remaining, and incorrectly reject the retry instead of replaying it.
+The replay check runs before the business rules. Otherwise, a retried refund of 60 against a charge of 100, whose first attempt already succeeded, would count its own earlier refund against itself, find only 40 remaining, and reject a retry that should have been replayed.
 
 ## Design decisions
 
-### Modeling 'Money'
+### Modelling money
 
-- **Problem:** Currencies around the world are not expressed equally. Currencies in North America, for example, have the concept of "cents" (i.e., decimal units) whereas a currency like the Japanese Yen does not. How should a transactions API handle differing currencies?
-- **Decision:** Amounts are stored as whole numbers (`long`) of a currency's smallest unit, which avoids floating-point rounding error. I roughly followed the guidance from the book "Patterns of Enterprise Application Architecture" to model a 'Money' type for the API. Then, using rules, I restrict the application of comparison operators to currencies of the same type.
-- **Tradeoff:** Interestingly, the biggest hurdle I faced was related to naming. In my research, I discovered that real-world payment APIs often solve the problem of currency representation by referring to decimal units as "minor" units. The term is standard (and the code's doc comments use it), but I found that for an API designed to learn systems design, the term "minor" added additional confusion in the names themselves. For this reason, I chose to name the property "amount" and live with the ugly naming conventions, such as `Amount.Amount` to access the (monetary) amount of a transaction.
+- **Problem:** Currencies have different minor units. CAD has cents, while JPY has no fractional unit. Floating-point types can't represent most decimal amounts exactly.
+- **Decision:** Amounts are stored as whole numbers (`long`) of the currency's smallest unit, wrapped in a `Money` value object following *Patterns of Enterprise Application Architecture*. Arithmetic and comparisons between different currencies are rejected, and arithmetic is checked so an overflow throws an error.
+- **Tradeoff:** The public field is named `amount` to match common payment APIs like [Stripe's](https://docs.stripe.com/currencies), and the contract documents that it's in minor units. In the code, this produces the slightly awkward `transaction.Amount.Amount`.
 
-### Deriving, rather than storing, account balances
+### Serializing writes per account
 
-- **Problem:** A balance is constantly changing as transactions are appended to the ledger. When a user requests their account balance, how can we be certain they are receiving their exact balance?
-- **Decision:** There are two main approaches to this problem: (1) store the calculated account balance in the database, or (2) dynamically calculate the account balance at the time the request is made to the `account/<id>/balance` route. I chose the second solution for two reasons: (1) I don't have to worry about the logistics of keeping each account's stored balance consistently up-to-date, and (2) the operations to calculate a balance at the point of the API request being made is not computationally inefficient for such a simple API.
-- **Tradeoff:** Iterating over an account's transactions to calculate a balance is at-least an `O(n)` operation. For a simple API, where accounts have few transactions, this is not an issue. If this were a real-world payments API, where accounts could have millions of transactions, an `O(n)` operation would be far too slow.
-
-### Resolving collisions using exponential backoff
-
-- **Problem** Concurrent requests on the same account could both pass a refund or payout check before either records its transaction.
-- **Decision** Each post acquires a PostgreSQL row lock on the account and holds it through the idempotency check, business rules, and transaction insert. On collision, the API retries the whole operation with a randomized exponential backoff, inspired by the book *Computer Networking: A Top-Down Approach*.
-- **Tradeoff** Writes to different accounts can proceed concurrently. Writes to a busy account can spend up to 1.3 seconds in backoff. After five failed attempts the API returns `503`, and the client can retry with the same idempotency key.
+- **Problem:** Concurrent requests on the same account could both pass a refund or payout check before either records its transaction, or both try to record the same idempotency key.
+- **Decision:** Each post takes a PostgreSQL row lock (`SELECT ... FOR UPDATE`) on the account and holds it through the idempotency check, the business rules, and the insert. A post that finds the account locked waits in PostgreSQL's lock queue, which serves waiters in arrival order, for at most `Ledger:LockTimeout`. If the unique index on account and idempotency key is ever violated anyway, the post resolves against the existing row as a replay or mismatch.
+- **Tradeoff:** Writes to different accounts proceed concurrently, and writes to one account are processed one at a time. A post that waits longer than the lock timeout returns `503`, and the client can retry with the same idempotency key.
 
 ### Testing
 
-- **Problem:** A ledger has to behave the same way on every retry and under contention, which is hard to confirm by hand.
-- **Decision** The integration tests host the API in-process with `WebApplicationFactory` and create a temporary PostgreSQL database for each fixture.
-- **Tradeoff** Running against a real server exercises migrations, the unique index, and row-lock retries. Integration tests require PostgreSQL to be running.
+- **Problem:** A ledger has to behave the same way on every retry and under contention, which is hard to confirm by hand and easy to fake with mocks.
+- **Decision:** Unit tests cover `Money` and the ledger rules. Integration tests host the API in-process with `WebApplicationFactory`. Testcontainers starts one PostgreSQL container per test run, and each test fixture gets its own database in it, dropped when the fixture is disposed.
+- **Tradeoff:** Running against a real server exercises migrations, the unique index, and row locking. The cost is slower tests and a dependency on Docker.
 
-## Known limitations
+## Scope
 
-- Different currencies cannot be compared. In a real-world transactions API, the ability to compare currencies (i.e., add, subtract, equate) would be critical. However, the purpose of this API to learn systems design concepts rather than tackling the deep problem of handling currencies.
-- No authorization service. With a real-world payments API, the ability to authenticate users would be critical for security.
-- Append-only is enforced by the API surface (there are no update or delete routes), not by the database, so nothing stops rows being changed directly. Accounts also cannot be closed or deleted.
-- The transaction list is not paginated; it returns every transaction for an account.
+The following are intentionally out of scope:
+
+- **Authentication and authorization.** Every endpoint, and the dashboard, is open. A deployment would need an identity provider and per-account access control in front of it.
+- **Currency conversion.** Each account holds a single currency, and amounts in different currencies can't be combined or compared.
+- **Database-enforced immutability.** Append-only behaviour is only enforced by the API surface (there are no update or delete routes). The database has no permissions or triggers enforcing it. Accounts can't be closed or deleted.
+- **Transaction history paging.** `GET /accounts/{id}/transactions` returns every transaction for the account; only the account list is paginated.
+
+## Configuration
+
+| Setting | Default | Description |
+| ------- | ------- | ----------- |
+| `ConnectionStrings:Ledger` | Compose database (Development only) | PostgreSQL connection string. Required; the app fails at startup without it. |
+| `Ledger:LockTimeout` | `00:00:02` | How long a post waits for an account's row lock before returning `503`. |
+| `Database:MigrateOnStartup` | `true` in Development, otherwise `false` | Applies EF Core migrations when the app starts. |
+
+Settings can also be supplied as environment variables (e.g., `ConnectionStrings__Ledger`).
 
 ## Run it
 
@@ -89,15 +109,21 @@ docker compose up -d --wait
 dotnet run --project LedgerApi
 ```
 
-Open the dashboard at [http://localhost:5052](http://localhost:5052). EF Core applies the PostgreSQL migration at startup. The Compose database listens on port 5432 on the local machine and persists in a named Docker volume.
+Open the dashboard at [http://localhost:5052](http://localhost:5052). The Compose database listens on port 5432 on the local machine and persists in a named Docker volume, and the Development connection string matches its credentials.
 
-The Development connection string matches the local Compose credentials. Set `ConnectionStrings__Ledger` to use a different server or to run outside the Development environment. The switch starts with a fresh PostgreSQL database.
+Outside Development, migrations aren't applied at startup, so several instances can start at once and the app doesn't need rights to change the schema. Apply them as a deployment step instead (e.g., with a migration bundle):
+
+```bash
+dotnet ef migrations bundle --project LedgerApi --output efbundle
+./efbundle --connection "<connection string>"
+```
 
 ## Run the tests
 
+Start Docker, then run:
+
 ```bash
-docker compose up -d --wait
 dotnet test
 ```
 
-The integration tests use the Compose server by default. To use another server, set `LEDGER_TEST_POSTGRES` to a maintenance connection string for a role that can create and drop the temporary test databases.
+The integration tests start their own PostgreSQL container with Testcontainers; the Compose database isn't needed.

@@ -5,6 +5,7 @@ using LedgerApi.Contracts.Requests;
 using LedgerApi.Data;
 using LedgerApi.Domain;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 using Npgsql;
 
 namespace LedgerApi.Services
@@ -31,13 +32,36 @@ namespace LedgerApi.Services
         public sealed record KeyReuseMismatch : PostResult;
     }
 
-    public class LedgerService(LedgerDbContext context)
+    public class LedgerService(LedgerDbContext context, IOptions<LedgerOptions> options)
     {
+        private const string IdempotencyIndex = "IX_Transactions_AccountId_IdempotencyKey";
+
+        /// <summary>
+        /// A validated post request, carried between the steps of <see cref="PostAsync"/>.
+        /// </summary>
+        private readonly record struct PostCommand(
+            Guid AccountId,
+            string IdempotencyKey,
+            TransactionType Type,
+            Money Amount,
+            Guid? OriginalTransactionId,
+            string RequestHash
+        );
+
         /// <summary>
         /// Posts a charge, refund, or payout to an account. Idempotency is enforced using a key.
         /// Retrying a request with the same idempotency key and identical payload returns the original transaction.
         /// Reusing the key with a different payload is rejected.
         /// </summary>
+        /// <remarks>
+        /// Each post runs in its own database transaction and holds the account's row lock from the
+        /// idempotency check through the insert, so concurrent posts to one account are serialized by
+        /// PostgreSQL's lock queue. A post that cannot get the lock within
+        /// <see cref="LedgerOptions.LockTimeout"/> returns <see cref="PostResult.Busy"/>.
+        /// The transaction is started manually, so EF Core's retrying execution strategy
+        /// (<c>EnableRetryOnFailure</c>) must stay off, or this must be wrapped in
+        /// <c>Database.CreateExecutionStrategy().ExecuteAsync(...)</c>.
+        /// </remarks>
         public async Task<PostResult> PostAsync(
             Guid accountId,
             string idempotencyKey,
@@ -52,53 +76,83 @@ namespace LedgerApi.Services
                 );
             }
 
-            // fingerprint of the payload, used to tell a true replay from key reuse
-            string requestHash = Fingerprint(type, req);
-
             Money requestedAmount = new(req.Amount, req.Currency);
             if (LedgerRules.CheckAmount(requestedAmount) is { } amountViolation)
             {
                 return new PostResult.Rejected(amountViolation);
             }
 
-            for (int attempt = 1; ; attempt++)
+            PostCommand command = new(
+                accountId,
+                idempotencyKey,
+                type,
+                requestedAmount,
+                OriginalIdFor(type, req),
+                // fingerprint of the payload, used to tell a true replay from key reuse
+                Fingerprint(type, req)
+            );
+
+            try
             {
-                try
-                {
-                    return await PostAttemptAsync(accountId, idempotencyKey, req, type, requestedAmount, requestHash, ct);
-                }
-                // Npgsql may wrap the PostgreSQL error as a transient EF Core failure.
-                catch (Exception ex)
-                    when (ex.GetBaseException() is PostgresException
+                return await PostLockedAsync(command, ct);
+            }
+            catch (Exception ex) when (IsLockTimeout(ex))
+            {
+                // lock_timeout expired while queued behind another post to this account
+                context.ChangeTracker.Clear();
+                return new PostResult.Busy();
+            }
+            catch (DbUpdateException ex)
+                when (ex.InnerException is PostgresException
                     {
-                        SqlState: PostgresErrorCodes.LockNotAvailable,
+                        SqlState: PostgresErrorCodes.UniqueViolation,
+                        ConstraintName: IdempotencyIndex,
                     })
+            {
+                // Defence in depth: the account lock should make this unreachable, but if another
+                // writer inserted this key first, resolve against its row instead of failing.
+                context.ChangeTracker.Clear();
+                if (
+                    await FindExistingTransactionAsync(
+                        command.AccountId,
+                        command.IdempotencyKey,
+                        command.RequestHash,
+                        ct
+                    ) is
+                    { } concurrentResult
+                )
                 {
-                    if (attempt == Backoff.MaxAttempts)
-                    {
-                        return new PostResult.Busy();
-                    }
-                    await Task.Delay(Backoff.Delay(attempt, Random.Shared), ct);
+                    return concurrentResult;
                 }
+                throw;
             }
         }
 
-        private async Task<PostResult> PostAttemptAsync(
-            Guid accountId,
-            string idempotencyKey,
-            PostTransactionRequest req,
-            TransactionType type,
-            Money requestedAmount,
-            string requestHash,
-            CancellationToken ct
-        )
+        /// <summary>
+        /// Locks the account row, then replays, rejects, or records the transaction and updates the
+        /// stored balance, all in one database transaction.
+        /// </summary>
+        private async Task<PostResult> PostLockedAsync(PostCommand command, CancellationToken ct)
         {
-            await using var write = await context.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
+            await using var write = await context.Database.BeginTransactionAsync(
+                IsolationLevel.ReadCommitted,
+                ct
+            );
 
-            // Serialize writes to this account so rule checks see the latest committed transactions.
-            var lockedAccounts = await context.Accounts
-                .FromSql($"""SELECT * FROM "Accounts" WHERE "Id" = {accountId} FOR UPDATE NOWAIT""")
-                .AsNoTracking()
+            // Wait in PostgreSQL's lock queue for at most LockTimeout. set_config(..., true) is
+            // transaction-scoped, like SET LOCAL, but accepts a bound parameter.
+            string lockTimeout = $"{(long)options.Value.LockTimeout.TotalMilliseconds}ms";
+            await context.Database.ExecuteSqlAsync(
+                $"SELECT set_config('lock_timeout', {lockTimeout}, true)",
+                ct
+            );
+
+            // Serialize writes to this account so rule checks see the latest committed state.
+            // ToListAsync (not SingleOrDefaultAsync) keeps EF from wrapping the locking query in a subquery.
+            var lockedAccounts = await context
+                .Accounts.FromSql(
+                    $"""SELECT * FROM "Accounts" WHERE "Id" = {command.AccountId} FOR UPDATE"""
+                )
                 .ToListAsync(ct);
             Account? account = lockedAccounts.SingleOrDefault();
             if (account is null)
@@ -108,7 +162,12 @@ namespace LedgerApi.Services
 
             // replay existing transaction for this key; after account lookup, before rule checks so retries skip them
             if (
-                await FindExistingTransactionAsync(accountId, idempotencyKey, requestHash, ct) is
+                await FindExistingTransactionAsync(
+                    command.AccountId,
+                    command.IdempotencyKey,
+                    command.RequestHash,
+                    ct
+                ) is
                 { } existing
             )
             {
@@ -116,35 +175,30 @@ namespace LedgerApi.Services
             }
 
             // request currency must match the account's currency
-            if (
-                LedgerRules.CheckCurrency(account.Currency, requestedAmount) is
-                { } currencyViolation
-            )
+            if (LedgerRules.CheckCurrency(account.Currency, command.Amount) is { } currencyViolation)
             {
                 return new PostResult.Rejected(currencyViolation);
             }
 
             // type-specific rules (refund limits, payout vs. balance)
-            if (
-                await CheckTypeRulesAsync(type, accountId, account, req, requestedAmount, ct) is
-                { } violation
-            )
+            if (await CheckTypeRulesAsync(command, account, ct) is { } violation)
             {
                 return new PostResult.Rejected(violation);
             }
 
-            // build the new ledger entry and persist it
-            LedgerTransaction transaction = new LedgerTransaction
+            // build the new ledger entry, apply it to the stored balance, and persist both
+            LedgerTransaction transaction = new()
             {
                 Id = Guid.NewGuid(),
-                AccountId = accountId,
-                Type = type,
-                Amount = requestedAmount,
-                OriginalTransactionId = OriginalIdFor(type, req),
-                IdempotencyKey = idempotencyKey,
-                RequestHash = requestHash,
+                AccountId = command.AccountId,
+                Type = command.Type,
+                Amount = command.Amount,
+                OriginalTransactionId = command.OriginalTransactionId,
+                IdempotencyKey = command.IdempotencyKey,
+                RequestHash = command.RequestHash,
                 CreatedAt = DateTimeOffset.UtcNow,
             };
+            account.Apply(transaction);
             context.Transactions.Add(transaction);
             await context.SaveChangesAsync(ct);
             await write.CommitAsync(ct);
@@ -152,66 +206,43 @@ namespace LedgerApi.Services
         }
 
         /// <summary>
-        /// Returns list of transactions associated with an account.
+        /// Returns the account's transactions, oldest first, or null if the account does not exist.
         /// </summary>
-        public async Task<List<LedgerTransaction>> GetTransactionsAsync(
+        public async Task<List<LedgerTransaction>?> GetTransactionsAsync(
             Guid accountId,
             CancellationToken ct
         )
         {
+            if (!await context.Accounts.AnyAsync(a => a.Id == accountId, ct))
+            {
+                return null;
+            }
+
             return await context
                 .Transactions.Where(t => t.AccountId == accountId)
+                .OrderBy(t => t.CreatedAt)
+                .ThenBy(t => t.Id)
                 .AsNoTracking()
                 .ToListAsync(ct);
-        }
-
-        /// <summary>
-        /// Returns account balance. Balances are calculated at function invocation, rather than being stored in a db field.
-        /// </summary>
-        public async Task<Money> GetBalanceAsync(
-            Guid accountId,
-            string currency,
-            CancellationToken ct
-        )
-        {
-            Money accountBalance = new(0, currency);
-            foreach (LedgerTransaction t in await GetTransactionsAsync(accountId, ct))
-            {
-                // signed values get appended to balance
-                accountBalance = accountBalance.Add(LedgerRules.Signed(t.Type, t.Amount));
-            }
-            return accountBalance;
         }
 
         /// <summary>
         /// Returns the rule violation specific to the transaction type, if any.
         /// </summary>
         private async Task<RuleViolation?> CheckTypeRulesAsync(
-            TransactionType type,
-            Guid accountId,
+            PostCommand command,
             Account account,
-            PostTransactionRequest req,
-            Money requested,
             CancellationToken ct
         ) =>
-            type switch
+            command.Type switch
             {
-                TransactionType.Charge => null,
-                TransactionType.Refund => await CheckRefundAsync(
-                    accountId,
-                    account,
-                    req,
-                    requested,
-                    ct
-                ),
-                TransactionType.Payout => LedgerRules.CheckPayout(
-                    await GetBalanceAsync(accountId, account.Currency, ct),
-                    requested
-                ),
+                TransactionType.Charge => LedgerRules.CheckCharge(account.GetBalance(), command.Amount),
+                TransactionType.Refund => await CheckRefundAsync(command, account, ct),
+                TransactionType.Payout => LedgerRules.CheckPayout(account.GetBalance(), command.Amount),
                 _ => throw new ArgumentOutOfRangeException(
-                    nameof(type),
-                    type,
-                    $"Transaction type, {type}, not found."
+                    nameof(command),
+                    command.Type,
+                    $"Transaction type, {command.Type}, not found."
                 ),
             };
 
@@ -220,26 +251,24 @@ namespace LedgerApi.Services
         /// Returns a rule violation, if any.
         /// </summary>
         private async Task<RuleViolation?> CheckRefundAsync(
-            Guid accountId,
+            PostCommand command,
             Account account,
-            PostTransactionRequest req,
-            Money requested,
             CancellationToken ct
         )
         {
             // refunds require a corresponding original transaction
-            if (req.OriginalTransactionId is not { } originalId)
+            if (command.OriginalTransactionId is not { } originalId)
             {
                 return new RuleViolation("original_required", "Original transaction required.");
             }
 
             LedgerTransaction? original = await context
                 .Transactions.AsNoTracking()
-                .FirstOrDefaultAsync(x => x.AccountId == accountId && x.Id == originalId, ct);
+                .FirstOrDefaultAsync(x => x.AccountId == account.Id && x.Id == originalId, ct);
 
             long refundedSoFar = await context
                 .Transactions.Where(t =>
-                    t.AccountId == accountId
+                    t.AccountId == account.Id
                     && t.Type == TransactionType.Refund
                     && t.OriginalTransactionId == originalId
                 )
@@ -247,9 +276,9 @@ namespace LedgerApi.Services
 
             return LedgerRules.CheckRefund(
                 original,
-                accountId,
+                account.Id,
                 new Money(refundedSoFar, account.Currency),
-                requested
+                command.Amount
             );
         }
 
@@ -282,8 +311,19 @@ namespace LedgerApi.Services
         }
 
         /// <summary>
+        /// True if the exception is PostgreSQL's lock_timeout (55P03). Npgsql classes 55P03 as transient,
+        /// so EF Core's default (non-retrying) execution strategy wraps it in an
+        /// <see cref="InvalidOperationException"/> suggesting EnableRetryOnFailure; this unwraps one level.
+        /// </summary>
+        private static bool IsLockTimeout(Exception ex) =>
+            (ex as PostgresException ?? ex.InnerException as PostgresException) is
+            {
+                SqlState: PostgresErrorCodes.LockNotAvailable,
+            };
+
+        /// <summary>
         /// Only refunds reference an original transaction; it is ignored for other types.
-        /// Shared by persistence and <see cref="Fingerprint"/> so the two cannot disagree.
+        /// Shared by <see cref="PostCommand"/> and <see cref="Fingerprint"/> so the two cannot disagree.
         /// </summary>
         private static Guid? OriginalIdFor(TransactionType type, PostTransactionRequest req) =>
             type == TransactionType.Refund ? req.OriginalTransactionId : null;

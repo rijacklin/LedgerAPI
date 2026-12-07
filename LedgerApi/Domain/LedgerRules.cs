@@ -95,6 +95,21 @@ namespace LedgerApi.Domain
         }
 
         /// <summary>
+        /// Returns a violation if the charge would push the balance past the largest representable amount.
+        /// </summary>
+        public static RuleViolation? CheckCharge(Money balance, Money requestedCharge)
+        {
+            if (balance.Amount > long.MaxValue - requestedCharge.Amount)
+            {
+                return new RuleViolation(
+                    "balance_overflow",
+                    "The charge would exceed the largest balance the ledger can hold."
+                );
+            }
+            return null;
+        }
+
+        /// <summary>
         /// Returns a violation if the payout exceeds the account's balance.
         /// </summary>
         public static RuleViolation? CheckPayout(Money balance, Money requestedPayout)

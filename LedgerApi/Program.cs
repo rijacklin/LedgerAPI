@@ -15,12 +15,18 @@ var connectionString = builder.Configuration.GetConnectionString("Ledger")
     ?? throw new InvalidOperationException("Configure ConnectionStrings:Ledger for PostgreSQL.");
 builder.Services.AddDbContext<LedgerDbContext>(ctx => ctx.UseNpgsql(connectionString));
 
+builder.Services.Configure<LedgerOptions>(builder.Configuration.GetSection(LedgerOptions.SectionName));
+builder.Services.AddScoped<AccountService>();
 builder.Services.AddScoped<LedgerService>();
 
 var app = builder.Build();
 
-using (var scope = app.Services.CreateScope())
+// Applying migrations at startup is convenient locally and in tests, but in production several
+// instances could start at once and the app would need DDL rights. There, run a migration bundle
+// (`dotnet ef migrations bundle`) as a deployment step instead.
+if (app.Configuration.GetValue<bool>("Database:MigrateOnStartup"))
 {
+    using var scope = app.Services.CreateScope();
     scope.ServiceProvider.GetRequiredService<LedgerDbContext>().Database.Migrate();
 }
 

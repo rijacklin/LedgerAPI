@@ -19,6 +19,9 @@ namespace LedgerApi.Data
         {
             base.OnModelCreating(b);
 
+            // supports keyset paging of accounts ordered by name, then id
+            b.Entity<Account>().HasIndex(a => new { a.Name, a.Id });
+
             // ensures Money's properties are mapped as columns on the transaction table
             b.Entity<LedgerTransaction>().ComplexProperty(t => t.Amount);
 

@@ -1,0 +1,11 @@
+# Normalize text files to LF in the repository and working tree, matching .editorconfig
+# (end_of_line = lf), regardless of each developer's core.autocrlf setting.
+* text=auto eol=lf
+
+# Windows-only scripts keep CRLF.
+*.cmd text eol=crlf
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+
+# Third-party minified bundles: exclude from diffs and GitHub language stats.
+LedgerApi/wwwroot/vendor/** -diff linguist-vendored

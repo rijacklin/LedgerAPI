@@ -120,3 +120,7 @@ Accept: application/json
 
 GET {{LedgerApi_HostAddress}}/accounts/{{createAccount.response.body.$.id}}/transactions
 Accept: application/json
+
+### List accounts by name, two per page. Pass the response's nextCursor as ?cursor= for the next page. Expect 200.
+
+GET {{LedgerApi_HostAddress}}/accounts?limit=2

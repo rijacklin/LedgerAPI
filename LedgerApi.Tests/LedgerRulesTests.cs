@@ -153,5 +153,46 @@ namespace LedgerApi.Tests
                 LedgerRules.Signed(TransactionType.Charge, Cad(amount))
             );
         }
+
+        /// <summary>
+        /// A charge that would push the balance past long.MaxValue is a rule violation, not a wrap-around.
+        /// </summary>
+        [Fact]
+        public void CheckCharge_Rejects_Balance_Overflow()
+        {
+            Assert.Null(LedgerRules.CheckCharge(Cad(long.MaxValue - 1), Cad(1)));
+            Assert.Equal(
+                "balance_overflow",
+                LedgerRules.CheckCharge(Cad(long.MaxValue - 1), Cad(2))?.Code
+            );
+        }
+
+        /// <summary>
+        /// Applying entries to an account adds charges and subtracts refunds and payouts.
+        /// </summary>
+        [Fact]
+        public void Account_Apply_Updates_Stored_Balance()
+        {
+            Account account = new() { Id = AccountId, Name = "Test", Currency = Currency };
+
+            account.Apply(Charge(10_000));
+            account.Apply(Transaction(TransactionType.Refund, 2_500));
+            account.Apply(Transaction(TransactionType.Payout, 5_000));
+
+            Assert.Equal(Cad(2_500), account.GetBalance());
+        }
+
+        /// <summary>
+        /// An entry for a different account cannot be applied.
+        /// </summary>
+        [Fact]
+        public void Account_Apply_Rejects_Other_Accounts_Entry()
+        {
+            Account account = new() { Id = AccountId, Name = "Test", Currency = Currency };
+
+            Assert.Throws<InvalidOperationException>(() =>
+                account.Apply(Transaction(TransactionType.Charge, 100, Guid.NewGuid()))
+            );
+        }
     }
 }

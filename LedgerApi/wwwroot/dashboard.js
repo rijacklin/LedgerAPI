@@ -86,7 +86,17 @@ createApp({
             loadingAccounts.value = true;
             accountsError.value = '';
             try {
-                accounts.value = await request(accountsUrl, 'Could not load accounts.');
+                // The account picker needs every account, so follow the cursor to the last page.
+                const loaded = [];
+                let cursor = null;
+                do {
+                    const query = new URLSearchParams({ limit: '200' });
+                    if (cursor) query.set('cursor', cursor);
+                    const page = await request(`${accountsUrl}?${query}`, 'Could not load accounts.');
+                    loaded.push(...page.items);
+                    cursor = page.nextCursor;
+                } while (cursor);
+                accounts.value = loaded;
                 accountId.value = accounts.value[0]?.id ?? '';
             } catch (error) {
                 accountsError.value = error.message;

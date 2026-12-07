@@ -1,10 +1,9 @@
+using System.ComponentModel.DataAnnotations;
 using LedgerApi.Contracts.Requests;
 using LedgerApi.Contracts.Responses;
-using LedgerApi.Data;
 using LedgerApi.Domain;
 using LedgerApi.Services;
 using Microsoft.AspNetCore.Mvc;
-using Microsoft.EntityFrameworkCore;
 
 namespace LedgerApi.Controllers
 {
@@ -13,24 +12,29 @@ namespace LedgerApi.Controllers
     /// </summary>
     [Route("accounts")]
     [ApiController]
-    public class AccountsController(LedgerDbContext context, LedgerService service) : ControllerBase
+    public class AccountsController(AccountService accounts, LedgerService ledger) : ControllerBase
     {
         /// <summary>
-        /// Lists the accounts available for viewing or posting transactions.
+        /// Lists accounts ordered by name, one page at a time. Pass the previous page's
+        /// <c>nextCursor</c> as <paramref name="cursor"/> to continue.
         /// </summary>
         [HttpGet]
-        public async Task<ActionResult<List<AccountResponse>>> GetAccounts(CancellationToken ct) =>
-            await context.Accounts
-                .AsNoTracking()
-                .OrderBy(account => account.Name)
-                .ThenBy(account => account.Id)
-                .Select(account => new AccountResponse(
-                    account.Id,
-                    account.Name,
-                    account.Currency,
-                    account.CreatedAt
-                ))
-                .ToListAsync(ct);
+        public async Task<ActionResult<PageResponse<AccountResponse>>> GetAccounts(
+            [FromQuery] string? cursor,
+            [FromQuery, Range(1, AccountService.MaxPageSize)] int limit = AccountService.DefaultPageSize,
+            CancellationToken ct = default
+        )
+        {
+            if (await accounts.ListAsync(cursor, limit, ct) is not { } page)
+            {
+                return Problem("The cursor is not valid.", statusCode: 400);
+            }
+
+            return new PageResponse<AccountResponse>(
+                page.Accounts.Select(AccountResponse.From).ToList(),
+                page.NextCursor
+            );
+        }
 
         /// <summary>
         /// Creates a new account in the given currency.
@@ -41,45 +45,34 @@ namespace LedgerApi.Controllers
             CancellationToken ct
         )
         {
-            // instantiate a new Account, add it to the DbSet, and persist it.
-            Account account = new Account
-            {
-                Id = Guid.NewGuid(),
-                Name = accountDto.Name,
-                Currency = accountDto.Currency,
-                CreatedAt = DateTimeOffset.UtcNow,
-            };
-            context.Accounts.Add(account);
-            await context.SaveChangesAsync(ct);
+            Account account = await accounts.CreateAsync(accountDto.Name, accountDto.Currency, ct);
 
             return CreatedAtAction(
                 nameof(GetBalance),
                 new { id = account.Id },
-                new AccountResponse(account.Id, account.Name, account.Currency, account.CreatedAt)
+                AccountResponse.From(account)
             );
         }
 
         /// <summary>
-        /// Returns the account's current balance, calculated from its transactions.
+        /// Returns the account's current balance.
         /// </summary>
         [HttpGet("{id:guid}/balance")]
         public async Task<ActionResult<BalanceResponse>> GetBalance(Guid id, CancellationToken ct)
         {
-            Account? account = await context.Accounts.FirstOrDefaultAsync(x => x.Id == id, ct);
-            if (account is null)
+            if (await accounts.FindAsync(id, ct) is not { } account)
             {
                 return NotFound();
             }
 
-            Money accountBalance = await service.GetBalanceAsync(id, account.Currency, ct);
-            return Ok(new BalanceResponse(account.Id, account.Currency, accountBalance.Amount));
+            return new BalanceResponse(account.Id, account.Currency, account.Balance);
         }
 
         /// <summary>
         /// Posts a charge, refund, or payout to an account. Requires an Idempotency-Key header.
         /// Returns 201 for a new transaction, 200 for a replay of an earlier request, 404 if the account
         /// does not exist, 422 if a business rule is violated or the key was reused with a different payload,
-        /// and 503 if the write kept colliding with other requests; retry with the same Idempotency-Key.
+        /// and 503 if the account stayed locked by other posts past the lock timeout; retry with the same Idempotency-Key.
         /// </summary>
         [HttpPost("{id:guid}/transactions")]
         public async Task<IActionResult> PostTransaction(
@@ -94,7 +87,7 @@ namespace LedgerApi.Controllers
                 return Problem("Idempotency-Key header is required.", statusCode: 400);
             }
 
-            PostResult result = await service.PostAsync(id, idempotencyKey, req, ct);
+            PostResult result = await ledger.PostAsync(id, idempotencyKey, req, ct);
 
             return result switch
             {
@@ -104,9 +97,9 @@ namespace LedgerApi.Controllers
                     TransactionResponse.From(c.Transaction)
                 ),
                 PostResult.Busy => Problem(
-                    detail: "The ledger is busy; retry with the same Idempotency-Key.",
+                    detail: "The account is busy with other posts; retry with the same Idempotency-Key.",
                     statusCode: 503,
-                    title: "Transaction collision"
+                    title: "Account busy"
                 ),
                 PostResult.Replayed r => Ok(TransactionResponse.From(r.Transaction)),
                 PostResult.AccountNotFound => NotFound(),
@@ -140,16 +133,12 @@ namespace LedgerApi.Controllers
             CancellationToken ct
         )
         {
-            Account? account = await context.Accounts.FirstOrDefaultAsync(x => x.Id == id, ct);
-            if (account is null)
+            if (await ledger.GetTransactionsAsync(id, ct) is not { } transactions)
             {
                 return NotFound();
             }
 
-            var transactions = await service.GetTransactionsAsync(id, ct);
-            return Ok(
-                transactions.Select(TransactionResponse.From).OrderBy(t => t.CreatedAt).ToList()
-            );
+            return transactions.Select(TransactionResponse.From).ToList();
         }
     }
 }

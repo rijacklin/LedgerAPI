@@ -21,20 +21,22 @@ namespace LedgerApi.Domain
 
         /// <summary>
         /// Returns the sum of this value and another in the same currency.
+        /// Throws <see cref="OverflowException"/> rather than wrapping silently.
         /// </summary>
         public Money Add(Money other)
         {
             EnsureCurrencyMatch(other);
-            return new Money(Amount + other.Amount, Currency);
+            return new Money(checked(Amount + other.Amount), Currency);
         }
 
         /// <summary>
         /// Returns this value minus another in the same currency. Result may be negative.
+        /// Throws <see cref="OverflowException"/> rather than wrapping silently.
         /// </summary>
         public Money Subtract(Money other)
         {
             EnsureCurrencyMatch(other);
-            return new Money(Amount - other.Amount, Currency);
+            return new Money(checked(Amount - other.Amount), Currency);
         }
 
         /// <summary>
