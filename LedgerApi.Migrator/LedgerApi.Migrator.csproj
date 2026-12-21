@@ -10,7 +10,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Amazon.Lambda.RuntimeSupport" Version="2.3.2" />
+    <PackageReference Include="Amazon.Lambda.RuntimeSupport" Version="2.3.3" />
   </ItemGroup>
 
   <ItemGroup>
